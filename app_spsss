@@ -1,0 +1,481 @@
+library(shiny)
+library(shinydashboard)
+library(haven)
+library(dplyr)
+library(stringr)
+library(DT)
+
+ui <- dashboardPage(
+  skin = "red",
+  dashboardHeader(title = "Generador de Informes Cardiología"),
+  
+  dashboardSidebar(
+    sidebarMenu(
+      menuItem("Cargar Matriz SPSS", tabName = "carga", icon = icon("file-upload")),
+      menuItem("Informe por Estamento", tabName = "informe", icon = icon("table"))
+    )
+  ),
+  
+  dashboardBody(
+    tabItems(
+      tabItem(tabName = "carga",
+              box(title = "1. Subir Base de Datos", width = 12, status = "primary", solidHeader = TRUE,
+                  fileInput("archivo_spss", "Seleccione el archivo .sav:", accept = c(".sav"))),
+              box(title = "Vista Previa de la Matriz Bruta", width = 12, status = "info",
+                  dataTableOutput("vista_previa"))
+      ),
+      
+      tabItem(tabName = "informe",
+              fluidRow(
+                box(title = "Cuadro Consolidado Clínico por Estamento", width = 12, status = "danger", solidHeader = TRUE, 
+                    p("Todas las variables solicitadas han sido contadas y divididas estrictamente por su Categoría Profesional."),
+                    DTOutput("tabla_maestra"))
+              ),
+              fluidRow(
+                box(title = "Detalle de Otras Patologías Registradas", width = 12, status = "info", solidHeader = TRUE,
+                    tableOutput("OTRAS"))
+              )
+      )
+    )
+  )
+)
+
+server <- function(input, output, session) {
+  
+  datos_limpios <- reactive({
+    req(input$archivo_spss)
+    
+    # 1. Leer y limpiar metadatos ocultos de SPSS
+    df_raw <- read_sav(input$archivo_spss$datapath)
+    df <- as.data.frame(lapply(df_raw, function(x) {
+      if (inherits(x, "labelled") || inherits(x, "haven_labelled")) {
+        unname(as.character(as_factor(x)))
+      } else {
+        unname(as.character(x))
+      }
+    }), stringsAsFactors = FALSE)
+    df[is.na(df)] <- ""
+    
+    # 2. ESCUDO ANTI-CHOQUES: Lista exacta de TODAS tus variables
+    columnas_esperadas <- c(
+      "CATEGORIA_PROFESIONAL", "SE_HA_PUESTO_MAPA", "HOLTER", "HIPERTENSION", "DIABETES_MELLITUS", "DISLIPIDEMIA", 
+      "TABAQUISMO", "ALCOHOL", "DROGAS", "PESO_CORPORAL", "ARRITMIAS", "SINCOPES", 
+      "VASCULOPATIA", "INSUF_RENAL_CRONICA", "ANTECEDENRS_ICTUS", "DISFUNCION_ERECTIL", 
+      "HIGADO_GRASO", "APNEA_SUEÑO", "CANTIDAD_SUEÑO", "CALIDAD_SUEÑO", "ESTRES", 
+      "TRABAJA_CON_TOXICOS", "BAJOS_ESTROGENOS", "PROTECCION_ANTICONCEPTIVO", 
+      "MAL_AMBIENTE_LABORAL", "PERSONALIDAD_TIPO_A_ESPOL", "FACTORES_TIESGO_CARDIOPATIA", 
+      "ANTECEDENTES_PADRES", "ANTECEDENTES_MADRES", "PROBLEMA_CORAZON", 
+      "ENFERMEDAD_REUMATOLOGICAS", "HISTORIA_CANCER", "PROBLEMAS_RESPIRATORIOS", 
+      "SALUD_MENTAL", "OTRAS", "HISTORIA_COVID", "AFECTACION_COVID", "LONG_COVID", "G_ROSE", 
+      "TIEMPO_DOLOR_CLASE_NYHA", "ELECTROCARDIOGRAMA", "USTED_SE_HA_REALIZADO_ESTUDIS_CLINICOS", 
+      "ECOCARDIOGRAMA_NORMAL", "ECO_VAS_NORMAL", "ECO_DIG_HIG_GRS", 
+      "PACIENTES_CON_BAJA_ADHERENCIA_DIETA_MEDITERRANEA", 
+      "USTED_REALIZA_EJERCICIOS_ANAEROBICOS", "USTED_REALIZA_EJERCICIOS_AEROBICOS"
+    )
+    
+    for (col in columnas_esperadas) {
+      if (!(col %in% names(df))) { df[[col]] <- "" }
+    }
+    
+    # 3. LÓGICA DE CÁLCULO Y AGRUPACIÓN
+    df <- df %>%
+      mutate(
+        Cat_Text = tolower(CATEGORIA_PROFESIONAL),
+        Estamento = case_when(
+          str_detect(Cat_Text, "profesor permanente|profesor no permanente|profesor") ~ "Profesorado",
+          str_detect(Cat_Text, "administraci|personal.*administr") ~ "Administrativo",
+          str_detect(Cat_Text, "servicio|personal.*servicio") ~ "Servicio",
+          str_detect(Cat_Text, "jubilado") ~ "Jubilado",
+          str_detect(Cat_Text, "estudiante") ~ "Estudiante",
+          TRUE ~ "No Especificado"
+        ),
+        
+        # ===== BANDERAS PARA ESTUDIO Y DIAGNÓSTICO =====
+        v_MAPA_24h = ifelse(str_detect(tolower(SE_HA_PUESTO_MAPA), "s[íi]"), 1, 0),
+        v_Holter = ifelse(str_detect(tolower(HOLTER), "s[íi]"), 1, 0),
+        v_EcoCard_General = 1,
+        v_EcoVasc_General = 1,
+        v_EcoDig_General = 1,
+        
+        # ===== FACTORES DE RIESGO MODIFICABLES =====
+        v_HTA = ifelse(str_detect(tolower(HIPERTENSION), "s[íi]"), 1, 0),
+        v_HTA_Tratada = ifelse(str_detect(tolower(HIPERTENSION), "s[íi], y si tratada|si, tratada"), 1, 0),
+        v_HTA_NoTratada = ifelse(str_detect(tolower(HIPERTENSION), "no tratada|si, pero no tratada"), 1, 0),
+        
+        v_Diabetes_T1_NoTratada = ifelse(str_detect(tolower(DIABETES_MELLITUS), "tipo 1.*no tratada"), 1, 0),
+        v_Diabetes_T1_Insulina  = ifelse(str_detect(tolower(DIABETES_MELLITUS), "tipo 1.*tratada con insulina$"), 1, 0),
+        v_Diabetes_T1_Insulina_Antidiabeticos = ifelse(str_detect(tolower(DIABETES_MELLITUS), "tipo 1.*insulina y antidiab[ée]ticos"), 1, 0),
+        v_Diabetes_T1_Solo_Antidiabeticos     = ifelse(str_detect(tolower(DIABETES_MELLITUS), "tipo 1.*solo con antidiab[ée]ticos"), 1, 0),
+        
+        v_Diabetes_T2_NoTratada = ifelse(str_detect(tolower(DIABETES_MELLITUS), "tipo 2.*no tratada"), 1, 0),
+        v_Diabetes_T2_Insulina  = ifelse(str_detect(tolower(DIABETES_MELLITUS), "tipo 2.*tratada con insulina$"), 1, 0),
+        v_Diabetes_T2_Insulina_Antidiabeticos = ifelse(str_detect(tolower(DIABETES_MELLITUS), "tipo 2.*insulina y antidiab[ée]ticos"), 1, 0),
+        v_Diabetes_T2_Solo_Antidiabeticos     = ifelse(str_detect(tolower(DIABETES_MELLITUS), "tipo 2.*solo con antidiab[ée]ticos"), 1, 0),
+        
+        v_Diabetes_NoTipo_Insulina = ifelse(str_detect(tolower(DIABETES_MELLITUS), "no especifica tipo.*insulina"), 1, 0),
+        v_Diabetes_NoTipo_Orales   = ifelse(str_detect(tolower(DIABETES_MELLITUS), "no especifica tipo.*antidiab[ée]ticos"), 1, 0),
+        v_Prediabetes_NoTratada    = ifelse(str_detect(tolower(DIABETES_MELLITUS), "prediabetes"), 1, 0),
+        
+        v_Dislipemia_Tratada = ifelse(str_detect(tolower(DISLIPIDEMIA), "^s[íi], tratada"), 1, 0),
+        v_Dislipemia_NoTratada = ifelse(str_detect(tolower(DISLIPIDEMIA), "^s[íi], no"), 1, 0),
+        v_Tabaquismo = ifelse(str_detect(tolower(TABAQUISMO), "menos de 5|entre 5|entre 15|mas de 20|más de 20"), 1, 0),
+        v_Alcohol_Ocasional = ifelse(str_detect(tolower(ALCOHOL), "ocasional"), 1, 0),
+        v_Alcohol_Semanal = ifelse(str_detect(tolower(ALCOHOL), "semanal|diario"), 1, 0),
+        v_Drogas = ifelse(str_detect(tolower(DROGAS), "s[íi]"), 1, 0),
+        v_Obesidad = ifelse(str_detect(tolower(PESO_CORPORAL), "obesidad") & !str_detect(tolower(PESO_CORPORAL), "no tiene"), 1, 0),
+        v_Sobrepeso = ifelse(str_detect(tolower(PESO_CORPORAL), "sobrepeso") & str_detect(tolower(PESO_CORPORAL), "no tiene obesidad"), 1, 0),
+        
+        v_Arritmias_Taquicardia = ifelse(str_detect(tolower(ARRITMIAS), "taquicardia"), 1, 0),
+        v_Arritmias_Bradicardia = ifelse(str_detect(tolower(ARRITMIAS), "bradicardia"), 1, 0),
+        v_Arritmias_Fibrilacion_Auricular = ifelse(str_detect(tolower(ARRITMIAS), "fibrilacion auricular"), 1, 0),
+        v_Arritmias_Fibrilacion_Ventricular = ifelse(str_detect(tolower(ARRITMIAS), "fibrilacion ventricular"), 1, 0),
+        v_Arritmias_Extrasistoles = ifelse(str_detect(tolower(ARRITMIAS), "extrasistoles"), 1, 0),
+        v_Arritmias_Extension_Aislada = ifelse(str_detect(tolower(ARRITMIAS), "extensible"), 1, 0),
+        
+        v_Sincope_Vasovagal = ifelse(str_detect(tolower(SINCOPES), "vasovagal"), 1, 0),
+        v_Sincope_Cardiaco = ifelse(str_detect(tolower(SINCOPES), "cardiaco"), 1, 0),
+        v_Sincope_Vertigo_Posicional = ifelse(str_detect(tolower(SINCOPES), "vertigo posicional"), 1, 0),
+        v_Sincope_Neurologico = ifelse(str_detect(tolower(SINCOPES), "neurologico|neurológico"), 1, 0),
+        v_Sincope_Ortostatico = ifelse(str_detect(tolower(SINCOPES), "ortostatico|ortostático"), 1, 0),
+        v_Vasc_Periferica = ifelse(str_detect(tolower(VASCULOPATIA), "periférica|periferica"), 1, 0),
+        v_Vasc_Carotidea = ifelse(str_detect(tolower(VASCULOPATIA), "carotidea"), 1, 0),
+        v_Renal_Cronica = ifelse(str_detect(tolower(INSUF_RENAL_CRONICA), "s[íi]"), 1, 0),
+        v_Ictus = ifelse(str_detect(tolower(ANTECEDENRS_ICTUS), "s[íi]"), 1, 0),
+        v_Disf_Erectil = ifelse(str_detect(tolower(DISFUNCION_ERECTIL), "s[íi]"), 1, 0),
+        v_Higado_Graso = ifelse(str_detect(tolower(HIGADO_GRASO), "s[íi]"), 1, 0),
+        v_Apnea = ifelse(str_detect(tolower(APNEA_SUEÑO), "s[íi]"), 1, 0),
+        
+        # ===== FACTORES DE RIESGO EMERGENTES =====
+        v_Cant_Sueno_Mala = ifelse(str_detect(tolower(CANTIDAD_SUEÑO), "mala"), 1, 0),
+        v_Cal_Sueno_Mala = ifelse(str_detect(tolower(CALIDAD_SUEÑO), "mala"), 1, 0),
+        v_Toxicos_Si = ifelse(str_detect(tolower(TRABAJA_CON_TOXICOS), "s[íi]"), 1, 0),
+        v_Bajos_Estrogenos = ifelse(str_detect(tolower(BAJOS_ESTROGENOS), "^s[íi]"), 1, 0),
+        v_Anticonceptivos_No = ifelse(str_detect(tolower(PROTECCION_ANTICONCEPTIVO), "^si"), 1, 0),
+        v_Estres_Trabajo = ifelse(str_detect(tolower(ESTRES), "trabajo"), 1, 0),
+        v_Estres_Familiar = ifelse(str_detect(tolower(ESTRES), "familiar"), 1, 0),
+        v_Mal_Ambiente = ifelse(str_detect(tolower(MAL_AMBIENTE_LABORAL), "s[íi]"), 1, 0),
+        v_Personalidad_A = ifelse(str_detect(tolower(PERSONALIDAD_TIPO_A_ESPOL), "s[íi]"), 1, 0),
+        
+        # ===== FACTORES DE RIESGO NO MODIFICABLES =====
+        v_Fam_Isquemica = ifelse(str_detect(tolower(FACTORES_TIESGO_CARDIOPATIA), "^s[íi]"), 1, 0),
+        v_Fam_Muerto_Temprana = ifelse(str_detect(tolower(FACTORES_TIESGO_CARDIOPATIA), "antes de los 55|antes de los 65"), 1, 0),
+        
+        # CORREGIDO AQUÍ: Eliminado el prefijo 'df$' que causaba el quiebre de la tabla
+        v_Antec_HTA = ifelse(str_detect(tolower(ANTECEDENTES_PADRES), "hta"), 1, 0) + 
+          ifelse(str_detect(tolower(ANTECEDENTES_MADRES), "hta"), 1, 0),
+        
+        v_Antec_DM = ifelse(str_detect(tolower(ANTECEDENTES_PADRES), "diabetes"), 1, 0) + 
+          ifelse(str_detect(tolower(ANTECEDENTES_MADRES), "diabetes"), 1, 0),
+        
+        v_Antec_Dislip = ifelse(str_detect(tolower(ANTECEDENTES_PADRES), "dislipidemia"), 1, 0) + 
+          ifelse(str_detect(tolower(ANTECEDENTES_MADRES), "dislipidemia"), 1, 0),
+        
+        # ===== HISTORIAL DE PROBLEMAS =====
+        v_Problema_Corazon = ifelse(str_detect(tolower(PROBLEMA_CORAZON), "s[íi]") & !str_detect(tolower(PROBLEMA_CORAZON), "^no"), 1, 0),
+        v_Reumatologica = ifelse(str_detect(tolower(ENFERMEDAD_REUMATOLOGICAS), "^tiene"), 1, 0),
+        v_Cancer = ifelse(!str_detect(tolower(HISTORIA_CANCER), "no tiene") & HISTORIA_CANCER != "", 1, 0),
+        
+        # 1. Normalizamos los textos quitando tildes y espacios extras para la comparación exacta
+        txt_resp_limpio  = chartr("áéíóú", "aeiou", trimws(tolower(PROBLEMAS_RESPIRATORIOS))),
+        txt_salud_limpio = chartr("áéíóú", "aeiou", trimws(tolower(SALUD_MENTAL))),
+        
+        # 2. COMPARACIONES EXACTAS BLINDADAS (Seguridad total sin usar factores numéricos)
+        v_EPOC = ifelse(txt_resp_limpio == "tiene epoc" | txt_resp_limpio == "tiene tanto epoc como asma", 1, 0),
+        v_Asma = ifelse(txt_resp_limpio == "tiene asma" | txt_resp_limpio == "tiene tanto epoc como asma", 1, 0),
+        
+        v_Ansiedad = ifelse(txt_salud_limpio == "tiene ansiedad" | txt_salud_limpio == "tiene ambas: depresion y ansiedad", 1, 0),
+        v_Depresion = ifelse(txt_salud_limpio == "tiene depresion" | txt_salud_limpio == "tiene ambas: depresion y ansiedad", 1, 0),
+        
+       
+        
+        v_Otras = ifelse(str_length(trimws(OTRAS)) > 2 & !str_detect(tolower(OTRAS), "^no$|^ninguno$|no tiene"), 1, 0),
+        
+        # ===== COVID Y COMPLICACIONES =====
+        v_Covid = ifelse(str_detect(tolower(HISTORIA_COVID), "s[íi]"), 1, 0),
+        v_Covid_Ingreso = ifelse(str_detect(tolower(HISTORIA_COVID), "ingreso|ingresado"), 1, 0),
+        v_Covid_Cardiaca = ifelse(str_detect(tolower(AFECTACION_COVID), "cardiovascular|cardiaca"), 1, 0),
+        v_Covid_Pulmonar = ifelse(str_detect(tolower(AFECTACION_COVID), "pulmonar|bronquitis|neumonia"), 1, 0),
+        v_Long_Covid = ifelse(str_detect(tolower(LONG_COVID), "s[íi]"), 1, 0),
+        
+        # ===== ESTUDIOS Y HALLAZGOS =====
+        v_GRose = ifelse(str_detect(tolower(G_ROSE), "s[íi]|positivo"), 1, 0),
+        v_NYHA_Alterado = ifelse(str_detect(tolower(TIEMPO_DOLOR_CLASE_NYHA), "clase ii|clase iii|clase iv|clase.*ii|clase.*iii|clase.*iv"), 1, 0),
+        v_ECG_Alterado = ifelse(str_detect(tolower(ELECTROCARDIOGRAMA), "alterado|s[íi]|no normal"), 1, 0),
+        v_Analisis_Clinicos = ifelse(str_detect(tolower(USTED_SE_HA_REALIZADO_ESTUDIS_CLINICOS), "s[íi]"), 1, 0),
+        
+        v_EcoCard_Alt = ifelse(str_detect(tolower(ECOCARDIOGRAMA_NORMAL), "^no|alterada"), 1, 0),
+        v_EcoVasc_Alt = ifelse(str_detect(tolower(ECO_VAS_NORMAL), "^no|alterada"), 1, 0),
+        v_EcoDig_Alt = ifelse(str_detect(tolower(ECO_DIG_HIG_GRS), "^no|alterada"), 1, 0),
+        
+        # ===== DIETA Y EJERCICIO =====
+        v_Dieta_Mala = ifelse(!is.na(as.numeric(PACIENTES_CON_BAJA_ADHERENCIA_DIETA_MEDITERRANEA)) & as.numeric(PACIENTES_CON_BAJA_ADHERENCIA_DIETA_MEDITERRANEA) > 9, 1, 0),
+        v_Ejercicio_Completo = ifelse(str_detect(tolower(USTED_REALIZA_EJERCICIOS_ANAEROBICOS), "s[íi]") & str_detect(tolower(USTED_REALIZA_EJERCICIOS_AEROBICOS), "s[íi]"), 1, 0)
+      )
+    return(df)
+  })
+  
+  output$vista_previa <- renderDataTable({ head(datos_limpios(), 5) })
+
+  detalle_tablas <- reactiveVal(list())
+  
+  output$tabla_maestra <- renderDT({
+    df <- datos_limpios()
+    
+    res <- df %>%
+      group_by(Estamento) %>%
+      summarise(
+        # SECCIÓN 1: PACIENTES NUEVOS Y ESTUDIOS BÁSICOS
+        `TOTAL Registrados` = n(),
+        `Ecografía Cardíaca` = sum(v_EcoCard_General, na.rm = TRUE),
+        `Ecografía Vascular` = sum(v_EcoVasc_General, na.rm = TRUE),
+        `Ecografía Digestiva` = sum(v_EcoDig_General, na.rm = TRUE),
+        `MAPA 24h` = sum(v_MAPA_24h, na.rm = TRUE),
+        `Holter` = sum(v_Holter, na.rm = TRUE),
+        
+        # SECCIÓN 2: FACTORES DE RIESGO MODIFICABLES
+        `HTA (Total)` = sum(v_HTA, na.rm = TRUE),
+        `HTA Tratada` = sum(v_HTA_Tratada, na.rm = TRUE),
+        `HTA No Tratada` = sum(v_HTA_NoTratada, na.rm = TRUE),
+        `Diabetes T1 - No Tratada` = as.integer(sum(v_Diabetes_T1_NoTratada, na.rm = TRUE)),
+        `Diabetes T1 - Con Insulina` = as.integer(sum(v_Diabetes_T1_Insulina, na.rm = TRUE)),
+        `Diabetes T1 - Insulina + Antidiabéticos` = as.integer(sum(v_Diabetes_T1_Insulina_Antidiabeticos, na.rm = TRUE)),
+        `Diabetes T1 - Solo Antidiabéticos` = as.integer(sum(v_Diabetes_T1_Solo_Antidiabeticos, na.rm = TRUE)),
+        
+        `Diabetes T2 - No Tratada` = as.integer(sum(v_Diabetes_T2_NoTratada, na.rm = TRUE)),
+        `Diabetes T2 - Con Insulina` = as.integer(sum(v_Diabetes_T2_Insulina, na.rm = TRUE)),
+        `Diabetes T2 - Insulina + Antidiabéticos` = as.integer(sum(v_Diabetes_T2_Insulina_Antidiabeticos, na.rm = TRUE)),
+        `Diabetes T2 - Solo Antidiabéticos` = as.integer(sum(v_Diabetes_T2_Solo_Antidiabeticos, na.rm = TRUE)),
+        
+        `Diabetes (Sin Tipo) - Con Insulina` = as.integer(sum(v_Diabetes_NoTipo_Insulina, na.rm = TRUE)),
+        `Diabetes (Sin Tipo) - Solo Antidiabéticos` = as.integer(sum(v_Diabetes_NoTipo_Orales, na.rm = TRUE)),
+        `Prediabetes - No Tratada` = as.integer(sum(v_Prediabetes_NoTratada, na.rm = TRUE)),
+        
+        `Dislipemia Tratada` = sum(v_Dislipemia_Tratada, na.rm = TRUE),
+        `Dislipemia no Tratada` = sum(v_Dislipemia_NoTratada, na.rm = TRUE),
+        `Tabaquismo` = sum(v_Tabaquismo, na.rm = TRUE),
+        `Alcohol Ocasional` = sum(v_Alcohol_Ocasional, na.rm = TRUE),
+        `Alcohol Semanal/Diario` = sum(v_Alcohol_Semanal, na.rm = TRUE),
+        `Drogas` = sum(v_Drogas, na.rm = TRUE),
+        `Obesidad` = sum(v_Obesidad, na.rm = TRUE),
+        `Sobrepeso` = sum(v_Sobrepeso, na.rm = TRUE),
+        `Arritmias - Taquicardia` = sum(v_Arritmias_Taquicardia, na.rm = TRUE),
+        `Arritmias - Bradicardia` = sum(v_Arritmias_Bradicardia, na.rm = TRUE),
+        `Arritmias - Fibrilación Auricular` = sum(v_Arritmias_Fibrilacion_Auricular, na.rm = TRUE),
+        `Arritmias - Fibrilación Ventricular` = sum(v_Arritmias_Fibrilacion_Ventricular, na.rm = TRUE),
+        `Arritmias - Extrasístoles` = sum(v_Arritmias_Extrasistoles, na.rm = TRUE),
+        `Arritmias - Extensión Aislada` = sum(v_Arritmias_Extension_Aislada, na.rm = TRUE),
+        `Síncope - Vasovagal` = sum(v_Sincope_Vasovagal, na.rm = TRUE),
+        `Síncope - Cardiaco` = sum(v_Sincope_Cardiaco, na.rm = TRUE),
+        `Síncope - Vértigo Posicional` = sum(v_Sincope_Vertigo_Posicional, na.rm = TRUE),
+        `Síncope - Neurológico` = sum(v_Sincope_Neurologico, na.rm = TRUE),
+        `Síncope - Ortostático` = sum(v_Sincope_Ortostatico, na.rm = TRUE),
+        `Vasculopatía Periférica` = sum(v_Vasc_Periferica, na.rm = TRUE),
+        `Vasculopatía Carotídea` = sum(v_Vasc_Carotidea, na.rm = TRUE),
+        `Insuficiencia Renal Crónica` = sum(v_Renal_Cronica, na.rm = TRUE),
+        `Antecedentes ICTUS/AIT` = sum(v_Ictus, na.rm = TRUE),
+        `Disfunción Eréctil` = sum(v_Disf_Erectil, na.rm = TRUE),
+        `Hígado Graso` = sum(v_Higado_Graso, na.rm = TRUE),
+        `Apnea del Sueño` = sum(v_Apnea, na.rm = TRUE),
+        
+        # SECCIÓN 3: FACTORES DE RIESGO EMERGENTES
+        `Mala Cantidad de Sueño` = sum(v_Cant_Sueno_Mala, na.rm = TRUE),
+        `Mala Calidad de Sueño` = sum(v_Cal_Sueno_Mala, na.rm = TRUE),
+        `Trabaja con Tóxicos` = sum(v_Toxicos_Si, na.rm = TRUE),
+        `Bajos Niveles de Estrógenos` = sum(v_Bajos_Estrogenos, na.rm = TRUE),
+        `NO Usa Anticonceptivos >35` = sum(v_Anticonceptivos_No, na.rm = TRUE),
+        `Estrés en el Trabajo` = sum(v_Estres_Trabajo, na.rm = TRUE),
+        `Estrés en Vida Familiar` = sum(v_Estres_Familiar, na.rm = TRUE),
+        `Mal Ambiente Laboral` = sum(v_Mal_Ambiente, na.rm = TRUE),
+        `Personalidad Tipo A` = sum(v_Personalidad_A, na.rm = TRUE),
+        
+        # SECCIÓN 4: FACTORES DE RIESGO NO MODIFICABLES
+        `Antecedentes Fam. Cardiopatía` = sum(v_Fam_Isquemica, na.rm = TRUE),
+        `Familiar Muerto 55/65` = sum(v_Fam_Muerto_Temprana, na.rm = TRUE),
+        `Antec. Padres/Madres: HTA` = sum(v_Antec_HTA, na.rm = TRUE),
+        `Antec. Padres/Madres: DM` = sum(v_Antec_DM, na.rm = TRUE),
+        `Antec. Padres/Madres: Dislipidemia` = sum(v_Antec_Dislip, na.rm = TRUE),
+        
+        # SECCIÓN 5: HISTORIAL DE PROBLEMAS
+        `Problemas Cardiacos Previos` = sum(v_Problema_Corazon, na.rm = TRUE),
+        `Enfermedad Reumatológica` = sum(v_Reumatologica, na.rm = TRUE),
+        `Cáncer` = sum(v_Cancer, na.rm = TRUE),
+        `EPOC` = sum(v_EPOC, na.rm = TRUE),
+        `Asma` = sum(v_Asma, na.rm = TRUE),
+        `Depresión` = sum(v_Depresion, na.rm = TRUE),
+        `Ansiedad` = sum(v_Ansiedad, na.rm = TRUE),
+        `Otras Patologías` = sum(v_Otras, na.rm = TRUE),
+        
+        # SECCIÓN 6: COVID Y COMPLICACIONES
+        `Pasaron COVID-19` = sum(v_Covid, na.rm = TRUE),
+        `COVID con Ingreso` = sum(v_Covid_Ingreso, na.rm = TRUE),
+        `COVID Afectación Cardíaca` = sum(v_Covid_Cardiaca, na.rm = TRUE),
+        `COVID Afectación Pulmonar` = sum(v_Covid_Pulmonar, na.rm = TRUE),
+        `Long COVID` = sum(v_Long_Covid, na.rm = TRUE),
+        
+        # SECCIÓN 7: HALLAZGOS EN ESTUDIOS
+        `G. Rose Positivo` = sum(v_GRose, na.rm = TRUE),
+        `NYHA Alterada` = sum(v_NYHA_Alterado, na.rm = TRUE),
+        `ECG Alterado` = sum(v_ECG_Alterado, na.rm = TRUE),
+        `Análisis Clínicos Realizados` = sum(v_Analisis_Clinicos, na.rm = TRUE),
+        `Eco. Cardíaca Alterada` = sum(v_EcoCard_Alt, na.rm = TRUE),
+        `Eco. Vascular Alterada` = sum(v_EcoVasc_Alt, na.rm = TRUE),
+        `Eco. Digestiva Alterada` = sum(v_EcoDig_Alt, na.rm = TRUE),
+        
+        # SECCIÓN 8: DIETA Y EJERCICIO
+        `Baja Adherencia Dieta Med.` = sum(v_Dieta_Mala, na.rm = TRUE),
+        `Ejercicio Aeróbico + Anaeróbico` = sum(v_Ejercicio_Completo, na.rm = TRUE)
+      )
+    
+    res_df <- as.data.frame(res)
+    res_t <- as.data.frame(t(res_df[, colnames(res_df) != "Estamento"]))
+    colnames(res_t) <- res_df$Estamento
+    res_t <- cbind(Variable = rownames(res_t), res_t)
+    rownames(res_t) <- NULL
+    res_t[] <- lapply(res_t, as.character)
+
+    est_cols <- setdiff(names(res_t), "Variable")
+
+    buscar_filas <- function(patrones) {
+      unique(unlist(lapply(patrones, function(patron) {
+        grep(patron, res_t$Variable, value = TRUE)
+      })))
+    }
+
+    crear_boton <- function(id) {
+      sprintf(
+        '<button type="button" class="btn btn-xs btn-primary detalle-categoria" data-categoria="%s">Ver detalle</button>',
+        id
+      )
+    }
+
+    grupos <- list(
+      list(id = "estudios", nombre = "Estudios realizados", patrones = c("Ecograf", "MAPA", "Holter")),
+      list(id = "hta", nombre = "HTA", principal = "HTA (Total)", patrones = c("^HTA ")),
+      list(id = "diabetes", nombre = "Diabetes y prediabetes", patrones = c("^Diabetes", "^Prediabetes")),
+      list(id = "dislipemia", nombre = "Dislipemia", patrones = c("^Dislipemia")),
+      list(id = "alcohol", nombre = "Alcohol", patrones = c("^Alcohol")),
+      list(id = "peso", nombre = "Peso corporal", patrones = c("^Obesidad$", "^Sobrepeso$")),
+      list(id = "arritmias", nombre = "Arritmias", patrones = c("^Arritmias")),
+      list(id = "sincopes", nombre = "Sincopes", patrones = c("ncope")),
+      list(id = "vasculopatia", nombre = "Vasculopatia", patrones = c("^Vasculopat")),
+      list(id = "sueno", nombre = "Sueno y apnea", patrones = c("Sue", "^Apnea")),
+      list(id = "estres", nombre = "Estres y ambiente laboral", patrones = c("^Estr", "Ambiente", "Personalidad")),
+      list(id = "antecedentes", nombre = "Antecedentes familiares", patrones = c("^Antecedentes Fam", "^Familiar Muerto", "^Antec\\. Padres")),
+      list(id = "respiratorios", nombre = "Problemas respiratorios", patrones = c("^EPOC$", "^Asma$")),
+      list(id = "salud_mental", nombre = "Salud mental", patrones = c("Depresi", "^Ansiedad$")),
+      list(id = "covid", nombre = "COVID-19", patrones = c("COVID")),
+      list(id = "hallazgos", nombre = "Hallazgos en estudios", patrones = c("^G\\. Rose", "^NYHA", "^ECG", "lisis Cl", "^Eco\\."))
+    )
+
+    filas_agrupadas <- character(0)
+    detalles <- list()
+    filas_principales <- list()
+
+    for (grupo in grupos) {
+      filas_grupo <- buscar_filas(grupo$patrones)
+      if (!is.null(grupo$principal) && grupo$principal %in% res_t$Variable) {
+        fila_principal <- res_t[res_t$Variable == grupo$principal, , drop = FALSE]
+        filas_detalle <- setdiff(filas_grupo, grupo$principal)
+      } else {
+        filas_detalle <- filas_grupo
+        if (length(filas_detalle) == 0) next
+        detalle_num <- res_t[res_t$Variable %in% filas_detalle, est_cols, drop = FALSE]
+        detalle_num[] <- lapply(detalle_num, function(x) suppressWarnings(as.numeric(x)))
+        fila_principal <- as.data.frame(t(colSums(detalle_num, na.rm = TRUE)))
+        names(fila_principal) <- est_cols
+        fila_principal <- cbind(Variable = grupo$nombre, fila_principal)
+      }
+
+      fila_principal$Variable <- grupo$nombre
+      fila_principal$Detalle <- crear_boton(grupo$id)
+      filas_principales[[grupo$id]] <- fila_principal
+
+      if (length(filas_detalle) > 0) {
+        tabla_detalle <- res_t[res_t$Variable %in% filas_detalle, , drop = FALSE]
+        detalles[[grupo$id]] <- list(titulo = grupo$nombre, tabla = tabla_detalle)
+      }
+
+      filas_agrupadas <- c(filas_agrupadas, filas_grupo)
+    }
+
+    res_principal <- res_t[0, , drop = FALSE]
+    res_principal$Detalle <- character(0)
+    grupos_insertados <- character(0)
+
+    for (i in seq_len(nrow(res_t))) {
+      variable_actual <- res_t$Variable[i]
+      grupo_actual <- NULL
+
+      for (grupo in grupos) {
+        if (variable_actual %in% buscar_filas(grupo$patrones)) {
+          grupo_actual <- grupo$id
+          break
+        }
+      }
+
+      if (!is.null(grupo_actual)) {
+        if (!(grupo_actual %in% grupos_insertados) && !is.null(filas_principales[[grupo_actual]])) {
+          res_principal <- rbind(res_principal, filas_principales[[grupo_actual]])
+          grupos_insertados <- c(grupos_insertados, grupo_actual)
+        }
+      } else {
+        fila_simple <- res_t[i, , drop = FALSE]
+        fila_simple$Detalle <- ""
+        res_principal <- rbind(res_principal, fila_simple)
+      }
+    }
+
+    detalle_tablas(detalles)
+    res_principal <- res_principal[, c("Variable", "Detalle", setdiff(names(res_principal), c("Variable", "Detalle")))]
+    
+    datatable(res_principal, escape = FALSE, callback = JS(
+      "table.on('click', 'button.detalle-categoria', function() {",
+      "  var categoria = $(this).data('categoria');",
+      "  Shiny.setInputValue('detalle_categoria', categoria, {priority: 'event'});",
+      "});"
+    ), options = list(
+      pageLength = -1,
+      scrollY = "750px",
+      scrollX = TRUE,
+      paging = FALSE,
+      dom = 't'
+    ), rownames = FALSE)
+  })
+
+  observeEvent(input$detalle_categoria, {
+    detalles <- detalle_tablas()
+    req(input$detalle_categoria %in% names(detalles))
+    detalle <- detalles[[input$detalle_categoria]]
+
+    showModal(modalDialog(
+      title = detalle$titulo,
+      DTOutput("tabla_detalle_categoria"),
+      size = "l",
+      easyClose = TRUE,
+      footer = modalButton("Cerrar")
+    ))
+
+    output$tabla_detalle_categoria <- renderDT({
+      datatable(detalle$tabla, options = list(
+        pageLength = -1,
+        scrollX = TRUE,
+        paging = FALSE,
+        dom = 't'
+      ), rownames = FALSE)
+    })
+  })
+  
+  output$OTRAS <- renderTable({
+    df <- datos_limpios()
+    df %>%
+      select(Estamento, OTRAS) %>%
+      mutate(OTRAS = trimws(OTRAS)) %>%
+      filter(OTRAS != "",
+             str_length(OTRAS) > 2,
+             !str_detect(tolower(OTRAS), "^no$|^ninguno$|no tiene")) %>%
+      arrange(Estamento) %>%
+      rename(`Categoría Profesional` = Estamento, `Patología / Observación Registrada` = OTRAS)
+  })
+}
+
+shinyApp(ui = ui, server = server)
